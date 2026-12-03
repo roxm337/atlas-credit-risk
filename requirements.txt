@@ -1,5 +1,5 @@
 # API
-fastapi==0.115.0
+fastapi[standard]
 uvicorn[standard]==0.30.6
 pydantic>=2.12.5
 
