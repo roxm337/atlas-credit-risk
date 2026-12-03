@@ -1,0 +1,25 @@
+[project]
+name = "atlas-credit-risk"
+version = "3.0.0"
+description = "FastAPI service for credit-risk model inference"
+requires-python = "==3.14.*"
+dependencies = [
+    "fastapi[standard]",
+    "joblib",
+    "numpy",
+    "pandas",
+    "pydantic",
+    "scikit-learn",
+    "threadpoolctl",
+    "uvicorn[standard]",
+]
+
+[dependency-groups]
+dev = ["httpx", "pytest"]
+training = ["python-calamine"]
+
+[tool.uv]
+package = false
+
+[tool.fastapi]
+entrypoint = "main:app"

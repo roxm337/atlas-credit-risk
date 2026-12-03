@@ -1,82 +1,88 @@
-import time
 import logging
+import time
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, Request, Depends
+
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from schemas import CreditRiskRequest, CreditRiskResponse, HealthResponse
-from predictor import get_predictor, CreditRiskPredictor
+from threadpoolctl import threadpool_limits
 
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger("credit_risk")
-START_TIME = time.time()
+from predictor import CreditRiskPredictor
+from schemas import (
+    CardDefaultRequest,
+    CardDefaultResponse,
+    CreditRiskRequest,
+    CreditRiskResponse,
+    HealthResponse,
+)
+
+logger = logging.getLogger("uvicorn.error")
+MAX_BATCH_SIZE = 100
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    get_predictor()
-    logger.info("Service Started - Model Ready")
-    yield
+    with threadpool_limits(limits=1):
+        predictor = CreditRiskPredictor()
+        app.state.predictor = predictor
+        app.state.started_at = time.monotonic()
+        logger.info("Models ready (BNPL %s, card default %s)", predictor.version, predictor.card_version)
+        try:
+            yield
+        finally:
+            del app.state.predictor
 
 
 app = FastAPI(
-    title="Service de Risque de Crédit - Maroc",
-    description="Scoring de risque de crédit pour le marché marocain",
-    version="2.0.0",
+    title="Atlas Credit Risk",
+    description="Morocco BNPL demo scoring and a credit-card default benchmark",
+    version="3.0.0",
     lifespan=lifespan,
 )
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 
-@app.middleware("http")
-async def log_requests(request: Request, call_next):
-    start = time.time()
-    response = await call_next(request)
-    latency_ms = (time.time() - start) * 1000
-    logger.info(f"{request.method} {request.url.path} -> {response.status_code} ({latency_ms:.1f}ms)")
-    return response
+def get_predictor(request: Request) -> CreditRiskPredictor:
+    predictor = getattr(request.app.state, "predictor", None)
+    if predictor is None:
+        raise HTTPException(status_code=503, detail="Models are not ready")
+    return predictor
 
 
 @app.get("/health", response_model=HealthResponse, tags=["Monitoring"])
-def health(predictor: CreditRiskPredictor = Depends(get_predictor)):
+def health(request: Request, predictor: CreditRiskPredictor = Depends(get_predictor)):
     return HealthResponse(
         status="ok",
-        model_loaded=predictor.model is not None,
+        model_loaded=True,
         model_version=predictor.version,
-        uptime_seconds=round(time.time() - START_TIME, 1),
+        card_model_version=predictor.card_version,
+        uptime_seconds=round(time.monotonic() - request.app.state.started_at, 1),
     )
 
 
-@app.post("/predict", response_model=CreditRiskResponse, tags=["Prediction"])
+@app.post("/predict", response_model=CreditRiskResponse, tags=["BNPL demo"])
 def predict(request: CreditRiskRequest, predictor: CreditRiskPredictor = Depends(get_predictor)):
-    try:
-        t_start = time.time()
-        result = predictor.predict(request.model_dump())
-        latency_ms = (time.time() - t_start) * 1000
-        return CreditRiskResponse(user_id=request.user_id, latency_ms=round(latency_ms, 2), **result)
-    except Exception as e:
-        logger.error(f"Predict error: {e}")
-        raise HTTPException(status_code=500, detail="Prediction failed")
+    start = time.perf_counter()
+    result, = predictor.predict_batch([request.model_dump()])
+    return CreditRiskResponse(**result, latency_ms=round((time.perf_counter() - start) * 1000, 2))
 
 
-@app.post("/predict/batch", response_model=list[CreditRiskResponse], tags=["Prediction"])
+@app.post("/predict/batch", response_model=list[CreditRiskResponse], tags=["BNPL demo"])
 def predict_batch(requests: list[CreditRiskRequest], predictor: CreditRiskPredictor = Depends(get_predictor)):
-    if len(requests) > 100:
-        raise HTTPException(status_code=400, detail="Max batch size is 100")
-    
-    results = []
-    for req in requests:
-        res = predictor.predict(req.model_dump())
-        results.append(CreditRiskResponse(user_id=req.user_id, **res))
-    return results
+    if len(requests) > MAX_BATCH_SIZE:
+        raise HTTPException(status_code=400, detail=f"Max batch size is {MAX_BATCH_SIZE}")
+    return predictor.predict_batch([request.model_dump() for request in requests])
 
 
-@app.exception_handler(ValueError)
-async def value_error_handler(request: Request, exc: ValueError):
-    return JSONResponse(status_code=422, content={"detail": str(exc)})
+@app.post("/predict/card-default", response_model=CardDefaultResponse, tags=["Card default benchmark"])
+def predict_card(request: CardDefaultRequest, predictor: CreditRiskPredictor = Depends(get_predictor)):
+    start = time.perf_counter()
+    result = predictor.predict_card(request.model_dump())
+    return CardDefaultResponse(**result, latency_ms=round((time.perf_counter() - start) * 1000, 2))
+
+
+@app.exception_handler(RequestValidationError)
+async def request_validation_error(request: Request, exc: RequestValidationError):
+    details = [{key: error[key] for key in ("loc", "msg", "type")} for error in exc.errors()]
+    return JSONResponse(status_code=422, content={"detail": details})

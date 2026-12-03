@@ -1,0 +1,11 @@
+*
+!requirements.txt
+!artifacts.py
+!features.py
+!main.py
+!predictor.py
+!schemas.py
+!models/
+models/*
+!models/bnpl.zip
+!models/card_default.zip
